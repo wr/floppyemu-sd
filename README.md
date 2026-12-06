@@ -64,6 +64,10 @@ macOS and Linux. (On Linux the metadata-noise problem mostly doesn't exist,
 but first-fit fragmentation still does, and `check`/`repair`/`push` work the
 same.)
 
+## Get help
+
+Questions? Ask in [Wells Workshop on Discord](https://discord.gg/gACNgfyB7k), where other FloppyEmu users can help too. Found a bug or want a feature? Open an [issue](https://github.com/wr/floppyemu-sd/issues).
+
 ## Not affiliated
 
 Not affiliated with Big Mess o' Wires — just fans who lost an evening to a
