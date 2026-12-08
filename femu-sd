@@ -13,19 +13,36 @@
 #            if a same-size file already exists it is overwritten IN PLACE
 #            (same clusters - physically cannot fragment), otherwise a
 #            fresh copy with metadata-noise suppression.
-#   list     show the disk images on the card.
+#            --to DEST picks where it goes on the card.
+#   list     show the disk images and archives (.sit etc.) FloppyEmu can
+#            load, including in folders.
 #   check    read the card's FAT directly and report per-file contiguity
 #            (needs sudo; tells you *before* the FloppyEmu complains).
-#   repair   repack the whole card (copy off, wipe, copy back in one
-#            pass) - the fix for an already-fragmented card.
+#   repair   repack the whole card (copy off, REFORMAT, copy back in one
+#            pass) - the fix for an already-fragmented card. The backup
+#            goes in ~/femu-sd-backups (or --backup-dir DIR) and is kept.
 #   eject    flush and eject the card.
 #
 # Usage:
-#   femu-sd [push] image.dsk [more.po ...] [/Volumes/CARD]
-#   femu-sd list|check|repair|eject [/Volumes/CARD]
+#   femu-sd [push] image.dsk [more.po ...] [--to DEST] [/Volumes/CARD]
+#   femu-sd repair [--backup-dir DIR] [/Volumes/CARD]
+#   femu-sd list|check|eject [/Volumes/CARD]
 #
-# The card is auto-detected (the mounted FAT volume); pass it explicitly
-# if you have several. macOS and Linux.
+# --to DEST is a path on the card, relative to its root (default: the
+# root), or a full path such as /Volumes/CARD/Games/. It names a folder if
+# it ends in "/", is an existing folder on the card, or its last part has
+# no extension; otherwise it is the full path and filename to use (single
+# image only). Missing folders are created. An existing folder on the card
+# can also be given by its full path without --to.
+#
+# Two kinds of lock: the SD card's lock switch makes the whole card
+# read-only, and push and repair stop if it's on. A locked image FILE
+# (Finder's "Locked", the FAT read-only flag) is a per-file setting the Emu
+# uses to write-protect that one disk. push and repair keep a file lock
+# that's on the card; push doesn't copy a file lock from your local copy.
+#
+# The card is auto-detected (the mounted FAT volume); pass its mount point
+# explicitly if you have several. macOS and Linux.
 
 set -u
 
@@ -42,10 +59,19 @@ fsize() {  # file size in bytes, portably
     if [ "$MAC" = 1 ]; then stat -f%z "$1"; else stat -c%s "$1"; fi
 }
 
+fdev() {  # device id of the filesystem holding a path, portably
+    if [ "$MAC" = 1 ]; then stat -f%d "$1"; else stat -c%d "$1"; fi
+}
+
+is_mount() {  # is this directory a mount point (i.e. a card, not a folder)?
+    [ -d "$1" ] || return 1
+    [ "$(cd "$1" && pwd -P)" = / ] && return 0
+    [ "$(fdev "$1")" != "$(fdev "$1/..")" ]
+}
+
 clean_dots() {  # remove the AppleDouble/metadata noise macOS drops on FAT
     if command -v dot_clean >/dev/null 2>&1; then dot_clean -m "$1" 2>/dev/null || true; fi
-    find "$1" -maxdepth 1 -name '._*' -delete 2>/dev/null || true
-    rm -f "$1/.DS_Store" 2>/dev/null || true
+    find "$1" -type f \( -name '._*' -o -name '.DS_Store' \) -delete 2>/dev/null || true
 }
 
 quiet_card() {  # stop background services from allocating clusters mid-copy
@@ -55,12 +81,86 @@ quiet_card() {  # stop background services from allocating clusters mid-copy
     fi
 }
 
+emu_kind() {  # file name -> KIND="image", "archive", or "" if FloppyEmu won't load it
+    # File types from the FloppyEmu manual. Keep in sync with fatmap.py.
+    # Sets KIND rather than printing it: list calls this once per file, and
+    # forking a subshell (and tr) for each one was most of list's run time.
+    KIND=""
+    shopt -s nocasematch
+    case "$1" in
+        */favdisks.txt|favdisks.txt) ;;   # the Favorites menu config
+        *.dsk|*.do|*.po|*.nib|*.woz|*.2mg|*.hdv|*.img|*.image|*.moof|*.hda|*.iso|*.cdr|*.toast)
+            KIND=image ;;
+        *.sit|*.hqx|*.bin|*.cpt|*.txt)  # auto-"boxed" by the Emu if < 1.4 MB
+            KIND=archive ;;
+    esac
+    shopt -u nocasematch
+}
+
+sizes_under() {  # dir [find predicates...] -> "path<TAB>size" per file, paths
+                 # relative to dir. One stat for all the files, not one each.
+    local dir="$1"; shift
+    if [ "$MAC" = 1 ]; then
+        ( cd "$dir" && find . "$@" -exec stat -f '%N%t%z' {} + )
+    else
+        ( cd "$dir" && find . "$@" -printf '%p\t%s\n' )
+    fi | sed 's|^\./||' | LC_ALL=C sort -t "$(printf '\t')" -k1,1
+}
+
+# File locks (not the card's lock switch, which makes the whole card
+# read-only and can't be overridden; see require_writable).
+# FloppyEmu treats a file with the FAT read-only attribute as write-
+# protected. macOS shows that attribute as the "uchg" flag (Finder's
+# "Locked"); Linux's vfat shows it as a file without write permission.
+is_locked() {
+    if [ "$MAC" = 1 ]; then
+        case ",$(stat -f %Sf "$1")," in *,uchg,*) return 0 ;; esac
+        return 1
+    fi
+    [ -z "$(find "$1" -maxdepth 0 -perm -200)" ]
+}
+set_lock()   { if [ "$MAC" = 1 ]; then chflags uchg "$1"; else chmod a-w "$1"; fi; }
+clear_lock() { if [ "$MAC" = 1 ]; then chflags nouchg "$1"; else chmod u+w "$1"; fi; }
+
 # ---------------------------------------------------------------- the card
+fat_mounts() {  # mount points of every mounted FAT volume, one per line
+    mount | awk '/msdos|exfat|vfat/ {sub(/^.* on /,""); sub(/ \(.*/,""); sub(/ type .*/,""); print}'
+}
+
+split_card_path() {  # full path on a card -> sets SPLIT_CARD (mount point) and
+                     # SPLIT_REL (path relative to it; may not exist yet)
+    local p="$1" probe rest="" phys m
+    probe="${p%/}"; [ -n "$probe" ] || probe=/
+    while [ ! -d "$probe" ]; do  # walk up to the deepest folder that exists
+        rest="${probe##*/}${rest:+/$rest}"
+        probe=$(dirname "$probe")
+    done
+    phys=$(cd "$probe" && pwd -P) || die "can't resolve $p"
+    m="$phys"
+    until is_mount "$m"; do m=$(dirname "$m"); done
+    if [ "$m" = / ] || ! fat_mounts | grep -qxF "$m"; then
+        printf 'femu-sd: %s is not on a mounted FloppyEmu card.\n' "$p" >&2
+        if [ "$m" = / ]; then
+            printf '  Paths on the card are relative to its root (--to Games/), or start\n' >&2
+            printf "  with the card's mount point. Mounted FAT volumes:\n" >&2
+        else
+            printf '  %s is not a FAT volume. Mounted FAT volumes:\n' "$m" >&2
+        fi
+        fat_mounts | sed 's/^/    /' >&2
+        exit 1
+    fi
+    SPLIT_CARD="$m"
+    SPLIT_REL="${phys#"$m"}"; SPLIT_REL="${SPLIT_REL#/}"
+    [ -n "$rest" ] && SPLIT_REL="${SPLIT_REL:+$SPLIT_REL/}$rest"
+    case "$p" in */) SPLIT_REL="$SPLIT_REL/" ;; esac  # keep "this is a folder"
+    return 0
+}
+
 find_card() {
     local cards=() line
     while IFS= read -r line; do
         cards+=("$line")
-    done < <(mount | awk '/msdos|exfat|vfat/ {sub(/^.* on /,""); sub(/ \(.*/,""); sub(/ type .*/,""); print}')
+    done < <(fat_mounts)
     if [ ${#cards[@]} -eq 0 ]; then
         die "no FAT-formatted volume is mounted - insert the FloppyEmu SD card"
     elif [ ${#cards[@]} -eq 1 ]; then
@@ -81,25 +181,147 @@ card_device() {  # mount point -> block device
     df "$1" | awk 'NR==2 {print $1}'
 }
 
+require_writable() {  # die early, before touching anything, if the card is read-only
+    local card="$1" probe="$1/.femu-sd-probe.$$"
+    # [ -w ] isn't enough: macOS's FSKit FAT driver reports a read-only card as
+    # writable. Check the mount flags, then confirm with a real test write.
+    if ! mount | grep -F " on $card " | grep -qE '[(, ](read-only|ro)[,)]' \
+       && ( : > "$probe" ) 2>/dev/null; then
+        rm -f "$probe" "$card/._${probe##*/}"  # macOS may add an AppleDouble twin
+        return 0
+    fi
+    if [ "$MAC" = 1 ] && diskutil info "$card" 2>/dev/null | grep -q 'Media Read-Only: *Yes'; then
+        die "$card is read-only - the SD card's lock switch is probably on. Slide it to unlocked and reinsert the card."
+    fi
+    die "$card is read-only (mounted read-only - if the card isn't locked, the filesystem may need repair, e.g. Disk Utility First Aid)"
+}
+
 # ---------------------------------------------------------------- commands
-cmd_push() {
-    local card="$1"; shift
-    [ $# -ge 1 ] || die "nothing to push - give me at least one disk image"
-    local img dest
+resolve_dest() {  # card dest image nimages -> full target path on the card
+    local card="$1" dest="$2" img="$3" n="$4" base rel leaf
+    base="${img##*/}"
+    [ -n "$dest" ] || { printf '%s\n' "$card/$base"; return; }
+    rel="$dest"
+    while :; do case "$rel" in /*) rel="${rel#/}" ;; *) break ;; esac; done
+    case "/$rel/" in */../*|*/./*) die "DEST may not contain . or .. : $dest" ;; esac
+    [ -n "$rel" ] || { printf '%s\n' "$card/$base"; return; }
+    case "$rel" in
+        */) printf '%s\n' "$card/${rel%/}/$base"; return ;;
+    esac
+    if [ -d "$card/$rel" ]; then printf '%s\n' "$card/$rel/$base"; return; fi
+    leaf="${rel##*/}"
+    case "$leaf" in
+        ?*.*)
+            [ "$n" -eq 1 ] || die "DEST '$dest' looks like a filename, but several images were given - DEST must be a folder"
+            [ -e "$card/$rel" ] && [ ! -f "$card/$rel" ] && die "DEST exists and is not a file: $dest"
+            printf '%s\n' "$card/$rel" ;;
+        *)  printf '%s\n' "$card/$rel/$base" ;;
+    esac
+}
+
+copy_file() {  # copy one file's data and modification time - no macOS metadata,
+               # and no lock: cp -p would carry a Finder lock over to the card
+    if [ "$MAC" = 1 ]; then cp -X "$1" "$2"; else cp "$1" "$2"; fi || return 1
+    touch -r "$1" "$2" 2>/dev/null || true
+}
+
+require_images() {  # every image argument must be an existing, readable local
+                   # file - checked before anything on the card changes
+    local img
     for img in "$@"; do
-        [ -f "$img" ] || die "no such image: $img"
-        dest="$card/$(basename "$img")"
-        if [ -f "$dest" ] && [ "$(fsize "$img")" -eq "$(fsize "$dest")" ]; then
-            dd if="$img" of="$dest" conv=notrunc status=none || die "dd failed for $img"
-            say "updated in place: $(basename "$dest") (same clusters - cannot fragment)"
+        if [ -f "$img" ]; then
+            [ -r "$img" ] || die "can't read $img (check its permissions) - nothing was copied"
+            continue
+        fi
+        case "$img" in */) img="${img%/}"; [ -n "$img" ] || img=/ ;; esac
+        case "${img##*/}" in
+            *.*) die "no such image: $img" ;;
+            *)   die "no such image: $img (to copy into a folder on the card, use --to $img/)" ;;
+        esac
+    done
+}
+
+card_cluster_kb() {  # card -> its cluster size in KB: what a 1-byte file takes up
+    local probe="$1/.femu-sd-probe.$$" kb=""
+    printf x > "$probe" 2>/dev/null && kb=$(du -k "$probe" | awk '{print $1}')
+    rm -f "$probe" "$1/._${probe##*/}"
+    case "$kb" in ''|*[!0-9]*|0) kb=64 ;; esac   # unknown: assume the largest FAT cluster
+    printf '%s\n' "$kb"
+}
+
+room_for() {  # card target image -> true if the image fits in the card's free
+              # space plus the space the target's old copy would give back
+    local card="$1" target="$2" img="$3" clus need free old=0
+    clus=$CLUSTER_KB
+    # whole clusters for the data, plus one for a directory that may have to grow
+    need=$(( ( $(fsize "$img") + clus * 1024 - 1 ) / (clus * 1024) * clus + clus ))
+    free=$(df -Pk "$card" | awk 'NR==2 {print $4}')
+    [ -f "$target" ] && old=$(du -k "$target" | awk '{print $1}')
+    ROOM_NEED=$need ROOM_HAVE=$((free + old))
+    [ "$need" -le "$ROOM_HAVE" ]
+}
+
+push_fail() {  # die, but first lock the target again if push unlocked it
+    [ "$relock" = 1 ] && set_lock "$target" 2>/dev/null
+    die "$1"
+}
+
+cmd_push() {
+    local card="$1" dest="$2"; shift 2
+    [ $# -ge 1 ] || die "nothing to push - give me at least one disk image"
+    local img target show relock
+    require_images "$@"
+    for img in "$@"; do
+        emu_kind "$img"
+        [ -n "$KIND" ] \
+            || say "note: ${img##*/} isn't a file type FloppyEmu loads - copying anyway"
+    done
+    require_writable "$card"
+    CLUSTER_KB=$(card_cluster_kb "$card")
+    for img in "$@"; do
+        target=$(resolve_dest "$card" "$dest" "$img" $#) || exit 1
+        show="${target#"$card"/}"
+        # a different-size image replaces the card's copy by emptying it and
+        # copying in, so make sure the new one fits before emptying anything
+        if ! { [ -f "$target" ] && [ "$(fsize "$img")" -eq "$(fsize "$target")" ]; } \
+           && ! room_for "$card" "$target" "$img"; then
+            if [ -f "$target" ]; then
+                die "not enough room on $card for $img: it needs ${ROOM_NEED} KB, and the card has ${ROOM_HAVE} KB counting the copy it would replace. $show was not changed."
+            fi
+            die "not enough room on $card for $img: it needs ${ROOM_NEED} KB, and the card has ${ROOM_HAVE} KB free."
+        fi
+        # a locked image FILE on the card (FAT read-only flag, not the card's
+        # lock switch) is write-protected on the Emu: unlock it to write, and
+        # lock it again afterwards
+        relock=0
+        if [ -f "$target" ] && is_locked "$target"; then
+            clear_lock "$target" || die "$show is locked on the card and couldn't be unlocked"
+            relock=1
+        fi
+        if [ -f "$target" ] && [ "$(fsize "$img")" -eq "$(fsize "$target")" ]; then
+            dd if="$img" of="$target" conv=notrunc status=none || push_fail "dd failed for $img"
+            say "updated in place: $img -> $show (same clusters - cannot fragment)"
         else
             quiet_card "$card"
-            if [ "$MAC" = 1 ]; then cp -X "$img" "$dest" || die "copy failed for $img"
-            else cp "$img" "$dest" || die "copy failed for $img"; fi
-            clean_dots "$card"
-            say "installed: $(basename "$dest")"
+            mkdir -p "$(dirname "$target")" || die "couldn't create folder for $show"
+            # create the (empty) file first and flush, so its directory entry -
+            # and any directory growth - is allocated before the data
+            : > "$target" || push_fail "couldn't create $show"
+            sync
+            # the image was readable and fits, so this fails only on a real
+            # read or write error - by then the card's old copy is gone
+            copy_file "$img" "$target" \
+                || push_fail "copy failed for $img - $show on the card is incomplete now. Fix the problem above and push it again."
+            say "installed: $img -> $show"
+        fi
+        if [ "$relock" = 1 ]; then
+            set_lock "$target" || die "couldn't lock $show again - it was locked (write-protected) before"
+            say "  $show is still locked (write-protected on the Emu)"
         fi
     done
+    # clean up only after the whole batch: deleting the small ._* files
+    # between copies leaves holes that the next copy would fragment into
+    clean_dots "$card"
     sync
     say "done. If the FloppyEmu says 'file not contiguous': femu-sd check, then femu-sd repair."
 }
@@ -107,17 +329,30 @@ cmd_push() {
 cmd_list() {
     local card="$1"
     say "images on $card:"
-    local f n found=0
-    for f in "$card"/*; do
-        [ -f "$f" ] || continue
-        n=$(basename "$f")
-        case "$n" in
-            .*|_*) continue ;;
-            *.dsk|*.DSK|*.do|*.DO|*.po|*.PO|*.2mg|*.2MG|*.hdv|*.HDV|*.nib|*.NIB|*.woz|*.WOZ|*.moof|*.MOOF|*.image|*.img|*.dsk.gz)
-                printf '    %-32s %10s bytes\n' "$n" "$(fsize "$f")"; found=1 ;;
-        esac
+    local rel size note i pw=0 sw=0
+    local paths=() sizes=() notes=()
+    while IFS=$'\t' read -r rel size; do
+        emu_kind "$rel"
+        [ -n "$KIND" ] || continue
+        note=""
+        if [ "$KIND" = archive ]; then
+            # the Emu "boxes" archives into a floppy image only if < 1.4 MB
+            if [ "$size" -ge 1474560 ]; then note="(archive - too big for the Emu to box)"
+            else note="(archive)"; fi
+        fi
+        paths+=("$rel"); sizes+=("$size"); notes+=("$note")
+        [ ${#rel} -gt $pw ] && pw=${#rel}
+        [ ${#size} -gt $sw ] && sw=${#size}
+    done < <(sizes_under "$card" -mindepth 1 \( -name '.*' -o -name '_*' \) -prune -o -type f)
+    [ ${#paths[@]} -gt 0 ] || { say "  (none)"; return; }
+    # columns sized to the widest entry, 4 spaces apart (same as check)
+    for ((i = 0; i < ${#paths[@]}; i++)); do
+        if [ -n "${notes[$i]}" ]; then
+            printf '    %-*s    %*s bytes    %s\n' "$pw" "${paths[$i]}" "$sw" "${sizes[$i]}" "${notes[$i]}"
+        else
+            printf '    %-*s    %*s bytes\n' "$pw" "${paths[$i]}" "$sw" "${sizes[$i]}"
+        fi
     done
-    [ "$found" = 1 ] || say "  (none)"
 }
 
 cmd_check() {
@@ -133,27 +368,258 @@ cmd_check() {
     sudo python3 "$fatmap" "$dev"
 }
 
+# ---------------------------------------------------------------- repair
+#
+# Why repair REFORMATS the card instead of just deleting its files:
+#
+# Deleting every file does not give a clean slate on FAT, so images copied
+# back can still come out fragmented. Two things survive a delete-all:
+#   1. Directory clusters. When the root directory fills up, FAT extends it
+#      with the next free cluster - often right in the middle of the data
+#      area. Deleting the files never gives those clusters back (FAT32 root
+#      directories don't shrink), so they stay behind as obstacles that
+#      copied-back images get split around.
+#   2. macOS system folders (.Spotlight-V100, .fseventsd). They can't be
+#      deleted out from under a mounted volume, and on a well-used card
+#      their files sit anywhere, again splitting the images around them.
+# Reformatting resets the FAT and the root directory, so the copy-back
+# starts on truly empty space. It's also the remedy the FloppyEmu manual
+# itself gives ("reformat the SD card").
+#
+# Because reformatting is destructive, it is heavily guarded: the device is
+# derived from the card's own mount point and must be a removable FAT
+# volume that isn't part of the boot disk; the backup is compared with the
+# card byte for byte before anything is erased, and the card is compared
+# with the backup again after the copy back. The backup goes in
+# ~/femu-sd-backups (not a temp folder macOS may clean out) and is kept
+# until you delete it. Locked files are recorded and locked again at the
+# end, since the Emu uses the lock for write protection.
+#
+# Whether the device really is an SD card can only be confirmed for SD
+# slots macOS reports as "Secure Digital" (e.g. a Mac's built-in reader).
+# A USB card reader reports plain "USB", the same as a flash drive or an
+# external disk, so in that case the prompt says what is and isn't known
+# (connection, device name, size) before asking to continue.
+#
+# On Linux, repair falls back to deleting files (no reformat): it can't
+# clear the leftovers above, so a check afterwards may still show
+# fragmentation.
+
+info_field() {  # diskutil info <target> <field> -> value
+    diskutil info "$1" 2>/dev/null | awk -F': *' -v k="$2" '$1 ~ "^ *"k"$" {print $2; exit}'
+}
+
+# find predicates for the user's files on a card: skip macOS's system folders
+# and metadata droppings, and femu-sd's own write probe
+USER_FILES=( \( -name '.Spotlight-V100' -o -name '.fseventsd' -o -name '.Trashes' \) -prune
+             -o -type f ! -name '._*' ! -name '.DS_Store' ! -name '.femu-sd-probe.*' )
+
+file_manifest() {  # dir -> sorted "path<TAB>size" of every user file in it
+    sizes_under "$1" "${USER_FILES[@]}"
+}
+
+locked_files() {  # dir -> sorted paths of the locked user files in it
+    local lockpred
+    if [ "$MAC" = 1 ]; then lockpred=(-flags +uchg); else lockpred=(! -perm -200); fi
+    ( cd "$1" && find . "${USER_FILES[@]}" "${lockpred[@]}" -print ) \
+        | sed 's|^\./||' | LC_ALL=C sort
+}
+
+same_contents() {  # manifest dir-a dir-b -> true if every file is byte-identical
+    local path size
+    while IFS=$'\t' read -r path size; do
+        cmp -s "$2/$path" "$3/$path" || { printf 'femu-sd: contents differ: %s\n' "$path" >&2; return 1; }
+    done <<< "$1"
+}
+
+restore_hint() {  # backup-root -> how to get the files back by hand
+    printf '  Your files are safe in %s/files\n' "$1" >&2
+    printf '  Do NOT re-run repair yet (it would back up the incomplete card).\n' >&2
+    printf '  Once the card is mounted and writable, restore with:\n' >&2
+    printf '    rsync -a "%s/files/" "<card>/"\n' "$1" >&2
+    if [ -s "$1/locked.txt" ]; then
+        printf '  and lock the files listed in %s/locked.txt again:\n' "$1" >&2
+        if [ "$MAC" = 1 ]; then
+            printf '    while IFS= read -r f; do chflags uchg "<card>/$f"; done < "%s/locked.txt"\n' "$1" >&2
+        else
+            printf '    while IFS= read -r f; do chmod a-w "<card>/$f"; done < "%s/locked.txt"\n' "$1" >&2
+        fi
+    fi
+}
+
+reformat_preflight() {  # macOS: decide whether it's safe to reformat; sets FMT_* vars
+    local card="$1" whole boot_whole boot_store
+    FMT_DEV=$(info_field "$card" "Device Identifier")
+    FMT_NAME=$(info_field "$card" "Volume Name")
+    FMT_FS=$(info_field "$card" "File System Personality")
+    FMT_PROTO=$(info_field "$card" "Protocol")
+    FMT_SIZE=$(info_field "$card" "Disk Size" | sed 's/ (.*//')
+    whole=$(info_field "$card" "Part of Whole")
+    FMT_MEDIA=$(info_field "$whole" "Device / Media Name")  # only on the whole disk
+    boot_whole=$(info_field / "Part of Whole")
+    boot_store=$(info_field / "APFS Physical Store")
+    case "$FMT_DEV" in
+        disk[0-9]*) ;;
+        *) die "couldn't identify the device for $card - not reformatting" ;;
+    esac
+    [ "$(info_field "$FMT_DEV" "Mount Point")" = "$card" ] \
+        || die "$card doesn't match device $FMT_DEV's mount point - not reformatting"
+    [ "$(info_field "$card" "Removable Media")" = Removable ] \
+        || die "$card is not on removable media - refusing to reformat it"
+    case "$FMT_FS" in
+        "MS-DOS FAT32"|"MS-DOS FAT16") ;;
+        *) die "$card is '$FMT_FS', not FAT16/FAT32 - refusing to reformat it" ;;
+    esac
+    case "$whole" in
+        "$boot_whole"|"${boot_store%s*}"|"") die "$card is on the boot disk ($whole) - refusing to reformat it" ;;
+    esac
+    case "$FMT_NAME" in
+        ""|"NO NAME") FMT_NAME=FLOPPYEMU ;;
+    esac
+}
+
+backup_base() {  # card -> absolute backup folder, never on the card itself
+    local card="$1" base probe
+    base="${BACKUP_DIR:-${FEMU_SD_BACKUPS:-$HOME/femu-sd-backups}}"
+    case "$base" in /*) ;; *) base="$PWD/$base" ;; esac
+    probe="$base"  # it may not exist yet: check the nearest folder that does
+    while [ ! -d "$probe" ]; do probe=$(dirname "$probe"); done
+    [ "$(fdev "$probe")" != "$(fdev "$card")" ] \
+        || die "the backup folder $base is on the card itself - it would be erased. Pick one elsewhere with --backup-dir."
+    printf '%s\n' "$base"
+}
+
 cmd_repair() {
-    local card="$1"
-    say "this repacks EVERY file on $card (copy off, wipe, copy back)"
+    local card="$1" reformat=0 base
+    require_writable "$card"
+    base=$(backup_base "$card") || exit 1
+    if [ "$MAC" = 1 ]; then
+        reformat=1
+        reformat_preflight "$card"
+    fi
+
+    if [ "$reformat" = 1 ]; then
+        say "this repacks EVERY file on $card: copy off, REFORMAT ($FMT_FS, name $FMT_NAME), copy back"
+        say "device: /dev/$FMT_DEV - everything on it will be erased (after a verified backup)"
+        say "  device name: ${FMT_MEDIA:-unknown}, size: ${FMT_SIZE:-unknown}, connection: ${FMT_PROTO:-unknown}"
+        if [ "$FMT_PROTO" = "Secure Digital" ]; then
+            say "  confirmed: this is an SD card (macOS reports it in an SD card slot)"
+        else
+            say "  NOT confirmed to be an SD card: macOS reports a ${FMT_PROTO:-unknown} device."
+            case "$FMT_PROTO" in
+                USB)
+                    say "  That is normal for a USB card reader, but a USB flash drive or external"
+                    say "  disk looks the same - check the name and size above before continuing." ;;
+                "Disk Image")
+                    say "  It is a mounted disk image file, not a physical card." ;;
+                *)
+                    say "  Check the name and size above before continuing." ;;
+            esac
+        fi
+    else
+        say "this repacks EVERY file on $card (copy off, delete all, copy back)"
+    fi
+    say "backup folder: $base (change with --backup-dir)"
     printf 'Continue? [y/N] '
     local a; read -r a
     [ "$a" = y ] || [ "$a" = Y ] || exit 1
-    local tmp; tmp=$(mktemp -d) || die "mktemp failed"
-    say "backing up card contents to $tmp ..."
+
+    # the backup defaults to the home folder, not $TMPDIR: macOS deletes old
+    # files from its temp folders on its own, and the backup may be the only
+    # copy for a while if something goes wrong. Layout:
+    #   <root>/files/       the card's files
+    #   <root>/locked.txt   the ones that were locked (write-protected)
+    local root bak
+    root="$base/$(basename "$card")-$(date +%Y%m%d-%H%M%S)"
+    bak="$root/files"
+    [ ! -e "$root" ] || die "$root already exists - card untouched"
+    mkdir -p "$bak" || die "couldn't create the backup folder $bak - card untouched"
+    [ "$(fdev "$bak")" != "$(fdev "$card")" ] \
+        || { rmdir "$bak" "$root"; die "the backup folder $base is on the card itself - card untouched"; }
+    local need avail
+    need=$(du -sk "$card" 2>/dev/null | awk '{print $1}')
+    avail=$(df -k "$bak" | awk 'NR==2 {print $4}')
+    [ -n "$need" ] && [ -n "$avail" ] && [ "$avail" -gt $((need + 102400)) ] \
+        || { rmdir "$bak" "$root"; die "not enough free space for the backup (need ~$((need / 1024)) MB in $base) - card untouched"; }
+
+    say "backing up card contents to $bak ..."
     rsync -a --exclude='._*' --exclude='.Spotlight-V100' --exclude='.fseventsd' \
-          --exclude='.Trashes' --exclude='.DS_Store' "$card/" "$tmp/" \
-        || die "backup failed - card untouched"
-    quiet_card "$card"
-    say "wiping card (system dirs kept) ..."
-    find "$card" -mindepth 1 -maxdepth 1 \
-         ! -name '.Spotlight-V100' ! -name '.fseventsd' ! -name '.Trashes' \
-         -exec rm -rf {} +
+          --exclude='.Trashes' --exclude='.DS_Store' --exclude='.femu-sd-probe.*' "$card/" "$bak/" \
+        || die "backup failed - card untouched (partial backup: $root)"
+    local manifest; manifest=$(file_manifest "$card")
+    [ -n "$manifest" ] || die "found no files to repack on $card - card untouched (backup dir: $root)"
+    [ "$manifest" = "$(file_manifest "$bak")" ] \
+        || die "backup doesn't match the card file-for-file - card untouched (backup dir: $root)"
+    # locks aren't part of the backup (rsync doesn't copy them), so record them
+    local locked; locked=$(locked_files "$card")
+    [ -z "$locked" ] || printf '%s\n' "$locked" > "$root/locked.txt" \
+        || die "couldn't save the list of locked files - card untouched (backup dir: $root)"
+    say "comparing the backup's contents with the card ..."
+    same_contents "$manifest" "$card" "$bak" \
+        || die "backup doesn't match the card's contents - card untouched (backup dir: $root)"
+    local nfiles nlocked=0
+    nfiles=$(printf '%s\n' "$manifest" | wc -l | tr -d ' ')
+    [ -z "$locked" ] || nlocked=$(printf '%s\n' "$locked" | wc -l | tr -d ' ')
+    say "backup verified byte for byte: $nfiles files ($nlocked locked)"
+
+    if [ "$reformat" = 1 ]; then
+        say "reformatting /dev/$FMT_DEV as $FMT_FS ..."
+        if ! diskutil eraseVolume "$FMT_FS" "$FMT_NAME" "/dev/$FMT_DEV"; then
+            printf 'femu-sd: reformat failed.\n' >&2; restore_hint "$root"; exit 1
+        fi
+        # the card is remounted after the erase; find where
+        card=$(info_field "$FMT_DEV" "Mount Point")
+        if [ -z "$card" ] || [ ! -d "$card" ]; then
+            printf 'femu-sd: the card did not remount after the reformat.\n' >&2; restore_hint "$root"; exit 1
+        fi
+        quiet_card "$card"
+    else
+        quiet_card "$card"
+        say "deleting everything on the card (system dirs kept) ..."
+        if ! find "$card" -mindepth 1 -maxdepth 1 \
+             ! -name '.Spotlight-V100' ! -name '.fseventsd' ! -name '.Trashes' \
+             -exec rm -rf {} +; then
+            printf 'femu-sd: delete failed - stopped before copying anything back.\n' >&2
+            restore_hint "$root"; exit 1
+        fi
+    fi
+
     say "copying back in one pass ..."
-    rsync -a "$tmp/" "$card/" || die "restore failed - your files are safe in $tmp"
+    # 1) every folder and an empty placeholder for every file, so all directory
+    #    entries (and any directory growth) are allocated BEFORE any data -
+    #    a directory growing mid-copy splits the file being written.
+    # 2) then the data, into the existing files (no new directory entries).
+    # 3) then the locks, last, since a locked file can't be written.
+    local f
+    ( cd "$bak" && find . -mindepth 1 -type d | LC_ALL=C sort ) | while IFS= read -r f; do
+        mkdir -p "$card/${f#./}" || exit 1
+    done || { printf 'femu-sd: restore failed creating folders.\n' >&2; restore_hint "$root"; exit 1; }
+    ( cd "$bak" && find . -type f | LC_ALL=C sort ) | while IFS= read -r f; do
+        : > "$card/${f#./}" || exit 1
+    done || { printf 'femu-sd: restore failed creating files.\n' >&2; restore_hint "$root"; exit 1; }
+    sync
+    ( cd "$bak" && find . -type f | LC_ALL=C sort ) | while IFS= read -r f; do
+        copy_file "$bak/${f#./}" "$card/${f#./}" || exit 1
+    done || { printf 'femu-sd: restore failed copying data.\n' >&2; restore_hint "$root"; exit 1; }
     clean_dots "$card"
     sync
-    say "repacked contiguously. Backup kept at $tmp until you delete it."
+    [ "$manifest" = "$(file_manifest "$card")" ] \
+        || { printf 'femu-sd: the card does not match the backup after the copy back.\n' >&2; restore_hint "$root"; exit 1; }
+    say "comparing the card's contents with the backup ..."
+    same_contents "$manifest" "$card" "$bak" \
+        || { printf "femu-sd: the card's contents do not match the backup after the copy back.\n" >&2; restore_hint "$root"; exit 1; }
+    if [ -n "$locked" ]; then
+        say "locking $nlocked file(s) again ..."
+        printf '%s\n' "$locked" | while IFS= read -r f; do set_lock "$card/$f"; done
+        [ "$(locked_files "$card")" = "$locked" ] || {
+            printf 'femu-sd: every file was copied back and verified, but the locks did not all\n' >&2
+            printf '  come back. Files that should be locked (write-protected) are listed in\n' >&2
+            printf '  %s/locked.txt\n' "$root" >&2
+            exit 1
+        }
+    fi
+    say "repacked and verified on $card. Backup kept at $root until you delete it."
+    say "run 'femu-sd check' to confirm every image is contiguous."
 }
 
 cmd_eject() {
@@ -167,7 +633,8 @@ cmd_eject() {
 }
 
 usage() {
-    sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'
+    # the header comment: line 2 up to the first blank line
+    sed -n '2,/^$/p' "$0" | sed -e '/^$/d' -e 's/^# \{0,1\}//'
     exit 0
 }
 
@@ -182,16 +649,82 @@ case "$1" in
     push|list|check|repair|eject) cmd="$1"; shift ;;
 esac
 
-# a trailing directory argument is the card; everything else is images
+# A mount-point argument is the card. For push, an existing folder on a card
+# given by its full path (/Volumes/CARD/Games) is the card plus a DEST, and
+# --to DEST says where to put the images. Everything else is an image: a
+# missing image is an error, never a destination, so a typo can't overwrite
+# a file on the card.
 card=""
+dest=""
+dest_set=0
+BACKUP_DIR=""
 args=()
-for a in "$@"; do
-    if [ -d "$a" ]; then card="$a"; else args+=("$a"); fi
+set_card() {  # one card per run
+    [ -z "$card" ] || [ "$card" = "$1" ] \
+        || die "two different cards given: $card and $1"
+    card="$1"
+}
+set_dest() {
+    [ "$dest_set" = 0 ] || die "more than one destination given ($dest and $1)"
+    dest="$1"; dest_set=1
+}
+while [ $# -gt 0 ]; do
+    a="$1"; shift
+    case "$a" in
+        --to)
+            [ "$cmd" = push ] || die "--to only goes with push"
+            [ $# -ge 1 ] && [ -n "$1" ] || die "--to needs a destination on the card, e.g. --to Games/"
+            set_dest "$1"; shift; continue ;;
+        --to=*)
+            [ "$cmd" = push ] || die "--to only goes with push"
+            [ -n "${a#--to=}" ] || die "--to needs a destination on the card, e.g. --to Games/"
+            set_dest "${a#--to=}"; continue ;;
+        --backup-dir)
+            [ "$cmd" = repair ] || die "--backup-dir only goes with repair"
+            [ $# -ge 1 ] && [ -n "$1" ] || die "--backup-dir needs a folder, e.g. --backup-dir ~/Backups/femu"
+            BACKUP_DIR="$1"; shift; continue ;;
+        --backup-dir=*)
+            [ "$cmd" = repair ] || die "--backup-dir only goes with repair"
+            BACKUP_DIR="${a#--backup-dir=}"
+            [ -n "$BACKUP_DIR" ] || die "--backup-dir needs a folder, e.g. --backup-dir ~/Backups/femu"
+            continue ;;
+        --)
+            # "./" keeps cp, stat etc. from reading a name like -x.dsk as options
+            for a in "$@"; do case "$a" in -*) a="./$a" ;; esac; args+=("$a"); done
+            break ;;
+        -?*)
+            die "unknown option: $a (to push a file whose name starts with -, put -- before it)" ;;
+    esac
+    if is_mount "$a"; then
+        c="${a%/}"; [ -n "$c" ] || c=/
+        set_card "$c"
+    elif [ "$cmd" = push ] && [ -d "$a" ]; then
+        # a folder: fine if it's on the card (dies with a hint if it isn't)
+        split_card_path "$a"
+        set_card "$SPLIT_CARD"
+        set_dest "$SPLIT_REL"
+    else
+        args+=("$a")
+    fi
 done
+
+# --to may also be a full path on the card: split it into card + path
+case "$dest" in
+    /*) split_card_path "$dest"
+        set_card "$SPLIT_CARD"
+        dest="$SPLIT_REL" ;;
+esac
+
+# check the images before asking which card, if it comes to that
+[ "$cmd" != push ] || require_images ${args+"${args[@]}"}
 [ -n "$card" ] || card=$(find_card) || exit 1
 
+if [ "$cmd" != push ] && [ ${#args[@]} -gt 0 ]; then
+    die "unexpected argument: ${args[0]} (give the card as its mount point, e.g. /Volumes/CARD)"
+fi
+
 case "$cmd" in
-    push)   cmd_push "$card" ${args+"${args[@]}"} ;;
+    push)   cmd_push "$card" "$dest" ${args+"${args[@]}"} ;;
     list)   cmd_list "$card" ;;
     check)  cmd_check "$card" ;;
     repair) cmd_repair "$card" ;;
