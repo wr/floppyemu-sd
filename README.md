@@ -58,11 +58,18 @@ What `push` does that `cp` doesn't:
   **in place** (`dd conv=notrunc`) — the file keeps its clusters, so an
   image the Emu already loads can never become fragmented by an update.
   Raw floppy images are fixed-size, so this covers the everyday case.
-- An image of a **different size** replaces the card's copy by emptying it
-  and copying in, which reuses its clusters. Before emptying anything,
-  `push` checks that every image can be read and that the new one fits
-  (free space plus what the old copy gives back). If not, it stops and the
-  card's copy is untouched.
+- A **new image, or one of a different size**, is copied next to the old
+  one, compared with your file, and only then swapped in. If the copy
+  fails, the card's copy is untouched.
+- On macOS, `push` checks that the new copy landed **in one piece**, without
+  sudo. If it didn't, it leaves that copy there to plug the holes, makes
+  another after it, and deletes the extras at the end. If the card is too
+  full for that, it warns you to run `repair`. (On Linux there's no
+  way to see this without root, so `push` can't check; run `femu-sd check`.)
+- Before changing anything, `push` checks that every image can be read and
+  that the new one fits. If it only fits in the space the old copy gives
+  back, the old copy is emptied first, so an error during that copy can
+  leave it incomplete; `push` tells you if so.
 - Fresh copies are made with Spotlight indexing disabled and the
   AppleDouble droppings cleaned up once the whole batch is done (deleting
   them between copies leaves holes the next copy would fragment into).

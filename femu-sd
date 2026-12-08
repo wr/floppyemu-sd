@@ -12,7 +12,8 @@
 #   push     copy an image to the card the safe way (DEFAULT command):
 #            if a same-size file already exists it is overwritten IN PLACE
 #            (same clusters - physically cannot fragment), otherwise a
-#            fresh copy with metadata-noise suppression.
+#            fresh copy is made next to the old one, checked, and swapped
+#            in. On macOS a copy that lands in pieces is made again.
 #            --to DEST picks where it goes on the card.
 #   list     show the disk images and archives (.sit etc.) FloppyEmu can
 #            load, including in folders.
@@ -71,7 +72,8 @@ is_mount() {  # is this directory a mount point (i.e. a card, not a folder)?
 
 clean_dots() {  # remove the AppleDouble/metadata noise macOS drops on FAT
     if command -v dot_clean >/dev/null 2>&1; then dot_clean -m "$1" 2>/dev/null || true; fi
-    find "$1" -type f \( -name '._*' -o -name '.DS_Store' \) -delete 2>/dev/null || true
+    # .femu-sd-probe.*: left over if the card was pulled during a push
+    find "$1" -type f \( -name '._*' -o -name '.DS_Store' -o -name '.femu-sd-probe.*' \) -delete 2>/dev/null || true
 }
 
 quiet_card() {  # stop background services from allocating clusters mid-copy
@@ -241,86 +243,189 @@ require_images() {  # every image argument must be an existing, readable local
     done
 }
 
-card_cluster_kb() {  # card -> its cluster size in KB: what a 1-byte file takes up
-    local probe="$1/.femu-sd-probe.$$" kb=""
-    printf x > "$probe" 2>/dev/null && kb=$(du -k "$probe" | awk '{print $1}')
+card_cluster() {  # card -> its cluster size in bytes: what a 1-byte file takes up
+    local probe="$1/.femu-sd-probe.$$" n=""
+    printf x > "$probe" 2>/dev/null \
+        && n=$(if [ "$MAC" = 1 ]; then stat -f%b "$probe"; else stat -c%b "$probe"; fi)
     rm -f "$probe" "$1/._${probe##*/}"
-    case "$kb" in ''|*[!0-9]*|0) kb=64 ;; esac   # unknown: assume the largest FAT cluster
-    printf '%s\n' "$kb"
+    case "$n" in ''|*[!0-9]*|0) n=128 ;; esac   # unknown: assume the largest FAT cluster
+    printf '%s\n' $((n * 512))
 }
 
 room_for() {  # card target image -> true if the image fits in the card's free
-              # space plus the space the target's old copy would give back
-    local card="$1" target="$2" img="$3" clus need free old=0
-    clus=$CLUSTER_KB
+              # space plus the space the target's old copy would give back.
+              # Sets ROOM_BESIDE=1 if it fits without giving the old copy up.
+    local card="$1" target="$2" img="$3" need free old=0
     # whole clusters for the data, plus one for a directory that may have to grow
-    need=$(( ( $(fsize "$img") + clus * 1024 - 1 ) / (clus * 1024) * clus + clus ))
+    need=$(( ( ( $(fsize "$img") + CLUSTER - 1 ) / CLUSTER + 1 ) * CLUSTER / 1024 ))
     free=$(df -Pk "$card" | awk 'NR==2 {print $4}')
     [ -f "$target" ] && old=$(du -k "$target" | awk '{print $1}')
-    ROOM_NEED=$need ROOM_HAVE=$((free + old))
+    ROOM_NEED=$need ROOM_HAVE=$((free + old)) ROOM_BESIDE=0
+    [ $((need + SPARE_KB)) -le "$free" ] && ROOM_BESIDE=1
     [ "$need" -le "$ROOM_HAVE" ]
 }
 
-push_fail() {  # die, but first lock the target again if push unlocked it
-    [ "$relock" = 1 ] && set_lock "$target" 2>/dev/null
-    die "$1"
+# Getting an image into one piece on macOS.
+#
+# macOS fills the lowest free clusters on the card first, so any hole near
+# the front splits the next copy that's bigger than the hole. It offers no
+# safe way to ask for one unbroken run (F_PREALLOCATE ignores "contiguous"
+# on FAT, and can damage the filesystem), and reading the FAT needs sudo.
+# But the inode number of a file on a FAT volume is its first cluster. So:
+# write all of the image but its last cluster, see where a 1-byte file would
+# go (that's where the last cluster goes), and compare with where the image
+# started. If it isn't in one piece, leave that copy there to plug the holes
+# and make another, which lands after it. The plugs are deleted at the end.
+#
+# Linux numbers inodes differently, so there's no check there. Holes matter
+# less: until the card is remounted or full, Linux writes after the last
+# thing it wrote instead of going back to fill them.
+
+next_free() {  # folder on the card -> the cluster the next file written gets
+    local probe="$1/.femu-sd-probe.$$" twin n t
+    twin="$1/._${probe##*/}"
+    printf x > "$probe" || return 1
+    n=$(stat -f%i "$probe")
+    if [ -e "$twin" ]; then   # macOS's AppleDouble twin may have gone first
+        t=$(stat -f%i "$twin")
+        [ "$t" -lt "$n" ] && n=$t
+    fi
+    rm -f "$probe" "$twin"
+    printf '%s\n' "$n"
+}
+
+fill_file() {  # image empty-file-on-card -> copy the image's data and time into
+               # it and compare. No macOS metadata, and no lock. Sets PIECES:
+               # 1 = in one piece, 2 = more than one, 0 = can't tell.
+    local img="$1" out="$2" n head first last
+    PIECES=0
+    n=$(( ( $(fsize "$img") + CLUSTER - 1 ) / CLUSTER ))
+    if [ "$SEE_CLUSTERS" = 1 ] && [ "$n" -gt 1 ]; then
+        head=$(( (n - 1) * CLUSTER ))
+        head -c "$head" "$img" >> "$out" || return 1
+        first=$(stat -f%i "$out")
+        TEMPS+=("${out%/*}/.femu-sd-probe.$$")   # next_free's, in case of Ctrl-C
+        last=$(next_free "${out%/*}") || return 1
+        dd if="$img" bs="$CLUSTER" skip=$((n - 1)) status=none >> "$out" || return 1
+        if [ "$last" -eq $((first + n - 1)) ]; then PIECES=1
+        elif [ "$last" -gt "$first" ]; then PIECES=2
+        fi   # lower than the start: not filled in order, so no telling
+    else
+        cat "$img" >> "$out" || return 1
+        [ "$SEE_CLUSTERS" = 1 ] && PIECES=1   # one cluster at most
+    fi
+    cmp -s "$img" "$out" || { printf "femu-sd: the copy doesn't match %s\n" "$img" >&2; return 1; }
+    touch -r "$img" "$out" 2>/dev/null || true
+}
+
+drop_temps() {  # delete push's temporary copies
+    local f
+    for f in ${TEMPS+"${TEMPS[@]}"}; do rm -f "$f" "${f%/*}/._${f##*/}"; done
+    TEMPS=()
+}
+
+copy_beside() {  # card target image -> copy to a temporary file next to the
+                 # target, in one piece if possible. Sets TEMP and PIECES.
+    local card="$1" target="$2" img="$3" tries=20 i
+    [ "$(fsize "$img")" -le 16777216 ] || tries=4   # hard disk images take a while
+    for ((i = 1; i <= tries; i++)); do
+        TEMP="${target%/*}/.femu-sd-probe.$$.${#TEMPS[@]}"
+        TEMPS+=("$TEMP")
+        # create the (empty) file first and flush, so its directory entry -
+        # and any directory growth - is allocated before the data
+        : > "$TEMP" || return 1
+        sync
+        fill_file "$img" "$TEMP" || return 1
+        [ "$PIECES" = 2 ] || return 0
+        room_for "$card" "$target" "$img"
+        [ "$ROOM_BESIDE" = 1 ] || return 0
+    done
+}
+
+push_exit() {  # however push ends, Ctrl-C included: delete the temporary
+               # copies, and lock the file push was working on if it unlocked it
+    drop_temps
+    [ -z "$RELOCK" ] || set_lock "$RELOCK" 2>/dev/null
 }
 
 cmd_push() {
     local card="$1" dest="$2"; shift 2
     [ $# -ge 1 ] || die "nothing to push - give me at least one disk image"
-    local img target show relock
+    local img target show
     require_images "$@"
     for img in "$@"; do
         emu_kind "$img"
         [ -n "$KIND" ] \
             || say "note: ${img##*/} isn't a file type FloppyEmu loads - copying anyway"
     done
+    TEMPS=("$card/.femu-sd-probe.$$") RELOCK=""   # the 1-byte write probe
+    trap push_exit EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM HUP
     require_writable "$card"
-    CLUSTER_KB=$(card_cluster_kb "$card")
+    CLUSTER=$(card_cluster "$card")
+    SPARE_KB=$((CLUSTER * 4 / 1024 + 8))   # a temporary copy's directory entry and AppleDouble file
+    SEE_CLUSTERS=0
+    [ "$MAC" = 1 ] && mount | grep -qF " on $card (msdos" && SEE_CLUSTERS=1
     for img in "$@"; do
         target=$(resolve_dest "$card" "$dest" "$img" $#) || exit 1
         show="${target#"$card"/}"
-        # a different-size image replaces the card's copy by emptying it and
-        # copying in, so make sure the new one fits before emptying anything
-        if ! { [ -f "$target" ] && [ "$(fsize "$img")" -eq "$(fsize "$target")" ]; } \
-           && ! room_for "$card" "$target" "$img"; then
-            if [ -f "$target" ]; then
-                die "not enough room on $card for $img: it needs ${ROOM_NEED} KB, and the card has ${ROOM_HAVE} KB counting the copy it would replace. $show was not changed."
+        [ ! -d "$target" ] || die "$show is a folder on the card"
+        # make sure a new or different-size image fits before changing anything
+        if ! { [ -f "$target" ] && [ "$(fsize "$img")" -eq "$(fsize "$target")" ]; }; then
+            room_for "$card" "$target" "$img"
+            if [ "$ROOM_BESIDE" = 0 ]; then   # free up what earlier copies left
+                drop_temps
+                clean_dots "$card"
             fi
-            die "not enough room on $card for $img: it needs ${ROOM_NEED} KB, and the card has ${ROOM_HAVE} KB free."
+            if ! room_for "$card" "$target" "$img"; then
+                if [ -f "$target" ]; then
+                    die "not enough room on $card for $img: it needs ${ROOM_NEED} KB, and the card has ${ROOM_HAVE} KB counting the copy it would replace. $show was not changed."
+                fi
+                die "not enough room on $card for $img: it needs ${ROOM_NEED} KB, and the card has ${ROOM_HAVE} KB free."
+            fi
         fi
         # a locked image FILE on the card (FAT read-only flag, not the card's
         # lock switch) is write-protected on the Emu: unlock it to write, and
         # lock it again afterwards
-        relock=0
         if [ -f "$target" ] && is_locked "$target"; then
+            RELOCK="$target"
             clear_lock "$target" || die "$show is locked on the card and couldn't be unlocked"
-            relock=1
         fi
         if [ -f "$target" ] && [ "$(fsize "$img")" -eq "$(fsize "$target")" ]; then
-            dd if="$img" of="$target" conv=notrunc status=none || push_fail "dd failed for $img"
+            dd if="$img" of="$target" conv=notrunc status=none || die "dd failed for $img"
             say "updated in place: $img -> $show (same clusters - cannot fragment)"
         else
             quiet_card "$card"
             mkdir -p "$(dirname "$target")" || die "couldn't create folder for $show"
-            # create the (empty) file first and flush, so its directory entry -
-            # and any directory growth - is allocated before the data
-            : > "$target" || push_fail "couldn't create $show"
-            sync
-            # the image was readable and fits, so this fails only on a real
-            # read or write error - by then the card's old copy is gone
-            copy_file "$img" "$target" \
-                || push_fail "copy failed for $img - $show on the card is incomplete now. Fix the problem above and push it again."
+            if [ "$ROOM_BESIDE" = 1 ]; then
+                # the old copy stays until the new one is complete
+                copy_beside "$card" "$target" "$img" \
+                    || die "copy failed for $img - $show was not changed."
+                sync
+                mv -f "$TEMP" "$target" || die "couldn't put the new $show in place"
+            else
+                # only fits in the old copy's space: empty it and copy in
+                : > "$target" || die "couldn't create $show"
+                sync
+                # the image was readable and fits, so this fails only on a real
+                # read or write error - by then the card's old copy is gone
+                fill_file "$img" "$target" \
+                    || die "copy failed for $img - $show on the card is incomplete now. Fix the problem above and push it again."
+            fi
             say "installed: $img -> $show"
+            [ "$PIECES" != 2 ] \
+                || say "  warning: couldn't get $show into one piece, so FloppyEmu may refuse it. Run femu-sd repair."
         fi
-        if [ "$relock" = 1 ]; then
+        if [ -n "$RELOCK" ]; then
             set_lock "$target" || die "couldn't lock $show again - it was locked (write-protected) before"
+            RELOCK=""
             say "  $show is still locked (write-protected on the Emu)"
         fi
     done
-    # clean up only after the whole batch: deleting the small ._* files
-    # between copies leaves holes that the next copy would fragment into
+    # clean up only after the whole batch: deleting temporary copies and the
+    # small ._* files between copies leaves holes for the next copy to fill
+    drop_temps
     clean_dots "$card"
     sync
     say "done. If the FloppyEmu says 'file not contiguous': femu-sd check, then femu-sd repair."
