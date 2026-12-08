@@ -37,6 +37,8 @@ plat_card_after_repair() {  # repair reformats; the card remounts, maybe elsewhe
     diskutil info "$_DEV" | awk -F': *' '/Mount Point/ {print $2; exit}'
 }
 
+plat_fat_source() { printf '%s\n' "${_DEV/\/dev\/disk//dev/rdisk}"; }   # what fatmap.py reads
+
 plat_lock()      { chflags uchg "$1"; }
 plat_is_locked() { case ",$(stat -f %Sf "$1")," in *,uchg,*) return 0 ;; esac; return 1; }
 plat_unlock_all() { chflags -R nouchg "$1" 2>/dev/null; chmod -R u+rwX "$1" 2>/dev/null; }

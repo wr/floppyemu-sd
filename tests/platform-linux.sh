@@ -88,6 +88,8 @@ plat_unmount() {
 
 plat_card_after_repair() { printf '%s\n' "$CARD"; }   # no reformat: same mount
 
+plat_fat_source() { printf '%s\n' "$TMP/card.img"; }   # what fatmap.py reads (no root needed)
+
 plat_lock()      { chmod a-w "$1"; }
 plat_is_locked() { [ -z "$(find "$1" -maxdepth 0 -perm -200)" ]; }
 plat_unlock_all() { chmod -R u+rwX "$1" 2>/dev/null; }

@@ -44,6 +44,11 @@ expect_out() { case "$OUT" in *"$1"*) ok "output has: $1" ;; *) bad "output has:
 expect()     { local d="$1"; shift; if "$@"; then ok "$d"; else bad "$d"; fi; }
 locked()     { plat_is_locked "$1"; }
 same()       { cmp -s "$1" "$2"; }
+one_piece()  {  # path on the card -> true if fatmap says it's contiguous
+    sync; OUT=$(python3 -I "$HERE/../fatmap.py" "$(plat_fat_source)" 2>&1)
+    printf '%s\n' "$OUT" | grep -qE "^  CONTIGUOUS +$1 "
+}
+no_temps()   { [ -z "$(find "$CARD" -name '*.femu-sd-probe.*' 2>/dev/null)" ]; }
 mkimg()      { dd if=/dev/urandom of="$1" bs=1k count="$2" status=none; }
 
 # ------------------------------------------------------------- setup
@@ -190,10 +195,53 @@ else
     expect "card copy unchanged" same v2/Lode.before "$CARD/Mac/Lode.dsk"
 fi
 
+# ------------------------------------------------------------- one piece
+# The Emu refuses an image that's in more than one piece. Three images in a
+# row, then changes that leave holes between them.
+if ! command -v python3 >/dev/null; then
+    t "images stay in one piece"; skip "python3 not found (fatmap.py needs it)"
+else
+    mkimg p1.dsk 400; mkimg p2.dsk 400; mkimg p3.dsk 400
+    "$FEMU" p1.dsk p2.dsk p3.dsk --to Pieces/ "$CARD" >/dev/null 2>&1 </dev/null
+
+    t "replacing an image with a bigger one keeps it in one piece"
+    mkimg v2/p1.dsk 900
+    run "$FEMU" v2/p1.dsk --to Pieces/ "$CARD"
+    expect_rc 0
+    expect "contents updated" same v2/p1.dsk "$CARD/Pieces/p1.dsk"
+    expect "in one piece" one_piece Pieces/p1.dsk
+
+    t "a new image that's bigger than the hole left behind is in one piece"
+    mkimg p4.dsk 700
+    run "$FEMU" p4.dsk --to Pieces/ "$CARD"
+    expect_rc 0
+    expect "Pieces/p4.dsk matches" same p4.dsk "$CARD/Pieces/p4.dsk"
+    expect "in one piece" one_piece Pieces/p4.dsk
+
+    t "a batch that replaces several images with bigger ones"
+    mkimg v2/p2.dsk 1000; mkimg v2/p3.dsk 1100; mkimg v2/p4.dsk 1200
+    run "$FEMU" v2/p2.dsk v2/p3.dsk v2/p4.dsk --to Pieces/ "$CARD"
+    expect_rc 0
+    for i in 2 3 4; do
+        expect "p$i.dsk matches" same "v2/p$i.dsk" "$CARD/Pieces/p$i.dsk"
+        expect "p$i.dsk in one piece" one_piece "Pieces/p$i.dsk"
+    done
+    expect "no temporary files left on the card" no_temps
+fi
+
 # ------------------------------------------------------------- failed pushes
-# Replacing an image of a different size empties the card's copy before
-# copying into it (reusing its clusters). A push that fails must leave the
-# card's copy as it was - the card may have the only copy.
+# A push that fails must leave the card's copy as it was - the card may
+# have the only copy.
+
+t "a copy that goes wrong partway leaves the card's copy intact"
+mkimg half.dsk 300; "$FEMU" half.dsk "$CARD" >/dev/null 2>&1 </dev/null
+mkimg v2/half.dsk 500
+mkdir -p "$TMP/badcmp"; printf '#!/bin/sh\nexit 1\n' > "$TMP/badcmp/cmp"; chmod +x "$TMP/badcmp/cmp"
+run env PATH="$TMP/badcmp:$PATH" "$FEMU" v2/half.dsk "$CARD"   # the copy never matches
+expect_rc 1
+expect_out "half.dsk was not changed"
+expect "card copy unchanged" same half.dsk "$CARD/half.dsk"
+expect "no temporary files left on the card" no_temps
 
 t "a push of an unreadable image leaves the card's copy intact"
 if [ "$(id -u)" = 0 ]; then

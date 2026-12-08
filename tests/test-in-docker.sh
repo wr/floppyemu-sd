@@ -23,11 +23,11 @@ echo "==> running the Linux tests in $IMAGE"
 exec docker run --rm --privileged -v "$REPO:/femu:ro" "$IMAGE" bash -c '
     set -e
     if command -v apt-get >/dev/null; then
-        apt-get update -qq && apt-get install -y -qq dosfstools rsync sudo util-linux diffutils >/dev/null
+        apt-get update -qq && apt-get install -y -qq dosfstools rsync sudo util-linux diffutils python3 >/dev/null
     elif command -v dnf >/dev/null; then
-        dnf install -y -q dosfstools rsync sudo util-linux diffutils findutils >/dev/null
+        dnf install -y -q dosfstools rsync sudo util-linux diffutils python3 findutils >/dev/null
     elif command -v apk >/dev/null; then
-        apk add -q bash dosfstools rsync sudo util-linux diffutils findutils coreutils
+        apk add -q bash dosfstools rsync sudo util-linux diffutils python3 findutils coreutils
     fi
     useradd -m tester 2>/dev/null || adduser -D tester
     echo "tester ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/tester
